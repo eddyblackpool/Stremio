@@ -1,5 +1,4 @@
 const http = require('node:http');
-const { watchedMovies } = require('./history');
 
 const port = 17347;
 const cinemeta = 'https://v3-cinemeta.strem.io';
@@ -78,7 +77,7 @@ async function* catalogPages(id, selection) {
 let history;
 function refreshHistory() {
   if (!history || history.expires < Date.now()) {
-    const result = watchedMovies().catch(error => {
+    const result = require('./history').watchedMovies().catch(error => {
       history = undefined;
       throw error;
     });
@@ -133,9 +132,41 @@ function reply(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
-if (process.argv.includes('--check')) {
+function createHandler(loadHistory, basePath = '') {
+  return async (request, response) => {
+    const pathname = request.url.split('?')[0];
+    if (basePath && !pathname.startsWith(basePath + '/')) {
+      return reply(response, 404, { error: 'Unknown add-on URL' });
+    }
+    if (request.method === 'OPTIONS') return reply(response, 204);
+    if (request.method !== 'GET') return reply(response, 405, { error: 'Use GET' });
+    const routePath = pathname.slice(basePath.length);
+    if (routePath === '/manifest.json') return reply(response, 200, manifest);
+    const route = routePath.match(/^\/catalog\/movie\/(top|year|imdbRating|releaseYear)(?:\/([^/]+))?\.json$/);
+    if (!route) return reply(response, 404, { error: 'Unknown add-on URL' });
+    const extra = new URLSearchParams(route[2]);
+    const offset = extra.get('skip') ?? '0';
+    const skip = Number(offset);
+    const genre = extra.get('genre');
+    if (!/^\d+$/.test(offset) || !Number.isSafeInteger(skip)) {
+      return reply(response, 400, { error: 'Invalid catalog offset' });
+    }
+    const options = route[1] === 'releaseYear' ? releaseYears : genres;
+    if (genre && !options.includes(genre)) return reply(response, 400, { error: 'Unknown catalog filter' });
+    try {
+      return reply(response, 200, await getCatalog(route[1], skip, await loadHistory(), genre));
+    } catch (error) {
+      console.error(error.message);
+      return reply(response, 503, { error: 'Could not load the movie catalog. Try refreshing Discover.' });
+    }
+  };
+}
+
+module.exports = { createHandler };
+
+if (require.main === module && process.argv.includes('--check')) {
   (async () => {
-    const watched = await watchedMovies();
+    const watched = await require('./history').watchedMovies();
     console.log(`Read ${watched.size} watched movies from Stremio.`);
     await Promise.all(catalogs.map(async ({ id, name }) => {
       const { metas } = await getCatalog(id, 0, watched);
@@ -148,28 +179,7 @@ if (process.argv.includes('--check')) {
     console.error(error.message);
     process.exitCode = 1;
   });
-} else {
-  http.createServer(async (request, response) => {
-    if (request.method === 'OPTIONS') return reply(response, 204);
-    if (request.method !== 'GET') return reply(response, 405, { error: 'Use GET' });
-    const pathname = request.url.split('?')[0];
-    if (pathname === '/manifest.json') return reply(response, 200, manifest);
-    const route = pathname.match(/^\/catalog\/movie\/(top|year|imdbRating|releaseYear)(?:\/([^/]+))?\.json$/);
-    if (!route) return reply(response, 404, { error: 'Unknown add-on URL' });
-    const extra = new URLSearchParams(route[2]);
-    const offset = extra.get('skip') ?? '0';
-    const skip = Number(offset);
-    const genre = extra.get('genre');
-    if (!/^\d+$/.test(offset) || !Number.isSafeInteger(skip)) {
-      return reply(response, 400, { error: 'Invalid catalog offset' });
-    }
-    const options = route[1] === 'releaseYear' ? releaseYears : genres;
-    if (genre && !options.includes(genre)) return reply(response, 400, { error: 'Unknown catalog filter' });
-    try {
-      return reply(response, 200, await getCatalog(route[1], skip, await refreshHistory(), genre));
-    } catch (error) {
-      console.error(error.message);
-      return reply(response, 503, { error: 'Could not load the movie catalog. Try refreshing Discover.' });
-    }
-  }).listen(port, '127.0.0.1', () => console.log(`Stremio add-on at http://127.0.0.1:${port}/manifest.json`));
+} else if (require.main === module) {
+  http.createServer(createHandler(refreshHistory))
+    .listen(port, '127.0.0.1', () => console.log(`Stremio add-on at http://127.0.0.1:${port}/manifest.json`));
 }

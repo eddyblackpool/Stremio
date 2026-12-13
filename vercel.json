@@ -1,0 +1,7 @@
+{
+  "framework": null,
+  "rewrites": [
+    { "source": "/addon/:path*", "destination": "/api/addon" },
+    { "source": "/sync", "destination": "/api/addon" }
+  ]
+}

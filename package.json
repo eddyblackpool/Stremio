@@ -10,6 +10,7 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@vercel/blob": "2.4.0",
     "classic-level": "^3.0.0"
   }
 }
