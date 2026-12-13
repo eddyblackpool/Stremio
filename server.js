@@ -3,24 +3,44 @@ const { watchedMovies } = require('./history');
 
 const port = 17347;
 const cinemeta = 'https://v3-cinemeta.strem.io';
+const genres = [
+  'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary',
+  'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Mystery', 'Romance', 'Sci-Fi',
+  'Sport', 'Thriller', 'War', 'Western'
+];
 const catalogs = [
   { id: 'top', name: 'Unwatched Movies · Popular' },
-  { id: 'year', name: 'Unwatched Movies · Recently Released' },
-  { id: 'imdbRating', name: 'Unwatched Movies · Top Rated' }
+  { id: 'year', name: 'Unwatched Movies · Newest Releases' },
+  { id: 'imdbRating', name: 'Unwatched Movies · Top Rated' },
+  { id: 'releaseYear', name: 'Unwatched Movies · By Release Year' }
 ];
+const currentYear = new Date().getFullYear();
+const releaseYears = Array.from({ length: currentYear - 1919 }, (_, index) => String(currentYear - index));
 const manifest = {
   id: 'local.unwatched-movies',
-  version: '1.0.0',
+  version: '1.2.0',
   name: 'Unwatched Movies',
   description: 'Browse movies that Stremio has not marked as watched on this PC.',
   resources: ['catalog'],
   types: ['movie'],
-  catalogs: catalogs.map(catalog => ({ ...catalog, type: 'movie', extra: [{ name: 'skip' }] }))
+  catalogs: catalogs.map(catalog => ({
+    ...catalog,
+    type: 'movie',
+    extra: [
+      catalog.id === 'releaseYear'
+        ? { name: 'genre', options: releaseYears, isRequired: true }
+        : { name: 'genre', options: genres },
+      { name: 'skip' }
+    ]
+  }))
 };
 
 const pages = new Map();
-async function cinemetaPage(id, skip) {
-  const url = `${cinemeta}/catalog/movie/${id}${skip ? `/skip=${skip}` : ''}.json`;
+async function cinemetaPage(id, skip, genre) {
+  const extra = new URLSearchParams();
+  if (genre) extra.set('genre', genre);
+  if (skip) extra.set('skip', skip);
+  const url = `${cinemeta}/catalog/movie/${id}${extra.size ? `/${extra}` : ''}.json`;
   const cached = pages.get(url);
   if (cached && cached.expires > Date.now()) return cached.result;
   const result = fetch(url, { signal: AbortSignal.timeout(10000) }).then(async response => {
@@ -38,6 +58,23 @@ async function cinemetaPage(id, skip) {
   }
 }
 
+async function* catalogPages(id, selection) {
+  const batchSize = id === 'year' ? 5 : 1;
+  const limit = id === 'year' ? 500 : Infinity;
+  const source = id === 'releaseYear' ? 'year' : id;
+  const sourceFilter = id === 'year' ? null : selection;
+  for (let skip = 0; skip < limit; skip += 50 * batchSize) {
+    const batch = await Promise.allSettled(Array.from({ length: batchSize }, (_, index) =>
+      cinemetaPage(source, skip + 50 * index, sourceFilter)
+    ));
+    for (const page of batch) {
+      if (page.status === 'rejected') throw page.reason;
+      if (!page.value.length) return;
+      yield page.value;
+    }
+  }
+}
+
 let history;
 function refreshHistory() {
   if (!history || history.expires < Date.now()) {
@@ -50,29 +87,37 @@ function refreshHistory() {
   return history.result;
 }
 
-async function getCatalog(id, skip, watched) {
+async function getCatalog(id, skip, watched, selection) {
+  const byYear = id === 'releaseYear';
+  const year = byYear ? selection || String(currentYear) : undefined;
+  const genre = byYear ? undefined : selection;
+  const newest = id === 'year';
   const seen = new Set();
   const metas = [];
   let remaining = skip;
   const now = Date.now();
-  for (let upstreamSkip = 0; metas.length < 100;) {
-    const page = await cinemetaPage(id, upstreamSkip);
-    if (!page.length) break;
+  for await (const page of catalogPages(id, year || genre)) {
     let fresh = 0;
-    for (const { id, type, name, poster, releaseInfo, imdbRating, released } of page) {
+    for (const { id, type, name, poster, releaseInfo, imdbRating, released, genres } of page) {
       if (!/^tt\d+$/.test(id) || type !== 'movie' || seen.has(id)) continue;
       seen.add(id);
       fresh++;
       if (watched.has(id) || Date.parse(released) > now) continue;
-      if (remaining > 0) {
+      if (year && String(releaseInfo) !== year) continue;
+      if (genre && !genres?.includes(genre)) continue;
+      if (!newest && remaining > 0) {
         remaining--;
         continue;
       }
-      metas.push({ id, type, name, poster, releaseInfo, imdbRating });
-      if (metas.length === 100) break;
+      metas.push({ id, type, name, poster, releaseInfo, imdbRating, genres, released });
+      if (!newest && metas.length === 100) break;
     }
-    if (!fresh) break;
-    upstreamSkip += page.length;
+    if ((!newest && metas.length === 100) || !fresh) break;
+  }
+  if (newest) {
+    const date = movie => Date.parse(movie.released) || Date.parse(`${movie.releaseInfo}-01-01`) || 0;
+    metas.sort((first, second) => date(second) - date(first) || first.id.localeCompare(second.id));
+    return { metas: metas.slice(skip, skip + 100) };
   }
   return { metas };
 }
@@ -109,12 +154,19 @@ if (process.argv.includes('--check')) {
     if (request.method !== 'GET') return reply(response, 405, { error: 'Use GET' });
     const pathname = request.url.split('?')[0];
     if (pathname === '/manifest.json') return reply(response, 200, manifest);
-    const route = pathname.match(/^\/catalog\/movie\/(top|year|imdbRating)(?:\/skip=(\d+))?\.json$/);
+    const route = pathname.match(/^\/catalog\/movie\/(top|year|imdbRating|releaseYear)(?:\/([^/]+))?\.json$/);
     if (!route) return reply(response, 404, { error: 'Unknown add-on URL' });
-    const skip = Number(route[2] || 0);
-    if (!Number.isSafeInteger(skip)) return reply(response, 400, { error: 'Invalid catalog offset' });
+    const extra = new URLSearchParams(route[2]);
+    const offset = extra.get('skip') ?? '0';
+    const skip = Number(offset);
+    const genre = extra.get('genre');
+    if (!/^\d+$/.test(offset) || !Number.isSafeInteger(skip)) {
+      return reply(response, 400, { error: 'Invalid catalog offset' });
+    }
+    const options = route[1] === 'releaseYear' ? releaseYears : genres;
+    if (genre && !options.includes(genre)) return reply(response, 400, { error: 'Unknown catalog filter' });
     try {
-      return reply(response, 200, await getCatalog(route[1], skip, await refreshHistory()));
+      return reply(response, 200, await getCatalog(route[1], skip, await refreshHistory(), genre));
     } catch (error) {
       console.error(error.message);
       return reply(response, 503, { error: 'Could not load the movie catalog. Try refreshing Discover.' });
